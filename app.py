@@ -14,7 +14,8 @@ from google.api_core import exceptions as gexc
 
 st.set_page_config(page_title="GEM AI - Dược lâm sàng", page_icon="💊", layout="wide")
 
-MODEL = "gemini-2.5-flash"
+# Thử lần lượt từ model mới nhất; tự bỏ qua model đã bị Google ngừng (NotFound)
+MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
 CATS = ["Bệnh học", "Dược lý", "Hướng dẫn điều trị", "Tài liệu khác"]
 KB_PATH = os.path.join(tempfile.gettempdir(), "gem_ai_kb.json")
 MAX_CHARS_DOC, MAX_CHARS_KB = 120000, 250000
@@ -75,32 +76,46 @@ def friendly_error(agent, e):
     if isinstance(e, gexc.ResourceExhausted) or "429" in low or "quota" in low:
         return f"⏳ {agent}: Hệ thống đang quá tải hoặc hết hạn mức (429). Vui lòng đợi 1-2 phút rồi thử lại."
     if isinstance(e, gexc.NotFound):
-        return f"🔎 {agent}: Không tìm thấy model. Vui lòng báo quản trị."
+        return f"🔎 {agent}: Không tìm thấy model Gemini phù hợp (Google có thể đã đổi tên hoặc ngừng model). Vui lòng báo quản trị cập nhật danh sách MODELS trong app.py."
     if isinstance(e, (gexc.ServiceUnavailable, gexc.DeadlineExceeded, gexc.RetryError, gexc.InternalServerError,
                       ConnectionError, TimeoutError)) or "connect" in low or "timeout" in low:
         return f"🌐 {agent}: Lỗi kết nối mạng hoặc máy chủ Google tạm thời không phản hồi. Vui lòng thử lại."
     return f"❌ {agent}: Lỗi không mong muốn: {msg[:300]}"
 
 
+@st.cache_resource
+def model_cache():
+    return {}
+
+
 def call_agent(agent, key, system, prompt, json_mode=False, temperature=0.3):
-    try:
-        genai.configure(api_key=key)
-        cfg = {"temperature": temperature, "max_output_tokens": 8192}
-        if json_mode:
-            cfg["response_mime_type"] = "application/json"
-        model = genai.GenerativeModel(MODEL, system_instruction=system, generation_config=cfg)
-        resp = model.generate_content(prompt)
+    cache = model_cache()
+    models = ([cache["m"]] if "m" in cache else []) + [m for m in MODELS if m != cache.get("m")]
+    last = None
+    for name in models:
         try:
-            text = resp.text
-        except ValueError:
-            raise AgentError(f"🚫 {agent}: Phản hồi bị chặn bởi bộ lọc an toàn. Hãy thử lại.")
-        if not text or not text.strip():
-            raise AgentError(f"⚠️ {agent}: Mô hình trả về nội dung rỗng. Hãy thử lại.")
-        return text.strip()
-    except AgentError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        raise AgentError(friendly_error(agent, e)) from e
+            genai.configure(api_key=key)
+            cfg = {"temperature": temperature, "max_output_tokens": 8192}
+            if json_mode:
+                cfg["response_mime_type"] = "application/json"
+            model = genai.GenerativeModel(name, system_instruction=system, generation_config=cfg)
+            resp = model.generate_content(prompt)
+            try:
+                text = resp.text
+            except ValueError:
+                raise AgentError(f"🚫 {agent}: Phản hồi bị chặn bởi bộ lọc an toàn. Hãy thử lại.")
+            if not text or not text.strip():
+                raise AgentError(f"⚠️ {agent}: Mô hình trả về nội dung rỗng. Hãy thử lại.")
+            cache["m"] = name
+            return text.strip()
+        except AgentError:
+            raise
+        except gexc.NotFound as e:
+            last = e
+            continue
+        except Exception as e:  # noqa: BLE001
+            raise AgentError(friendly_error(agent, e)) from e
+    raise AgentError(friendly_error(agent, last))
 
 
 def parse_json(text):
