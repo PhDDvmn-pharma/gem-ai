@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
-"""GEM AI - Trợ lý Thực hành Dược lâm sàng (Multi-Agent: Manager - Employee - Tester)"""
+"""GEM AI - Trợ lý Thực hành Dược lâm sàng: giao diện Sinh viên (chat) + Giảng viên (kho tài liệu)."""
+import hmac
 import io
 import json
+import os
+import random
 import re
-from datetime import datetime
+import tempfile
 
 import streamlit as st
 import google.generativeai as genai
@@ -11,324 +14,373 @@ from google.api_core import exceptions as gexc
 
 st.set_page_config(page_title="GEM AI - Dược lâm sàng", page_icon="💊", layout="wide")
 
+MODEL = "gemini-2.5-flash"
+CATS = ["Bệnh học", "Dược lý", "Hướng dẫn điều trị", "Tài liệu khác"]
+KB_PATH = os.path.join(tempfile.gettempdir(), "gem_ai_kb.json")
+MAX_CHARS_DOC, MAX_CHARS_KB = 120000, 250000
+THEMES = ["đái tháo đường type 2 + tăng huyết áp", "suy tim + rung nhĩ", "bệnh thận mạn + tăng huyết áp",
+          "COPD/hen + bệnh tim mạch", "viêm khớp/gút + đau dạ dày", "rối loạn lipid máu + bệnh mạch vành",
+          "động kinh/trầm cảm + bệnh mạn tính", "loét dạ dày + thấp khớp", "suy giáp + loãng xương + đái tháo đường",
+          "tăng huyết áp + gút + rối loạn lipid máu"]
+
 # ============================ SYSTEM INSTRUCTIONS ============================
-MANAGER_PROMPT = """Bạn là AGENT 1 - MANAGER (Điều phối & Chuẩn hóa dữ liệu) trong hệ thống GEM AI Dược lâm sàng.
-NHIỆM VỤ: Đọc dữ liệu lâm sàng thô (bệnh án, đơn thuốc, câu hỏi) và chuẩn hóa thành JSON.
-QUY TẮC NGHIÊM NGẶT:
-1. CHỈ trích xuất thông tin có trong dữ liệu gốc. Thiếu thông tin -> ghi null và đưa vào "thong_tin_con_thieu". TUYỆT ĐỐI không bịa số liệu.
-2. Chuẩn hóa tên thuốc về hoạt chất (INN) kèm tên biệt dược nếu có; giữ nguyên liều, đường dùng, tần suất như bản gốc.
-3. Nếu có đủ tuổi, cân nặng, creatinin huyết thanh, giới: ghi nhận giá trị gốc; KHÔNG tự tính CrCl/eGFR (để Employee tính), trừ khi dữ liệu gốc đã nêu sẵn.
-4. Đơn vị giữ nguyên (mg/dL hay µmol/L) và ghi rõ đơn vị.
-5. Liệt kê nhiệm vụ cần xử lý cụ thể, ưu tiên theo mức độ nguy cơ.
-ĐỊNH DẠNG: chỉ trả về MỘT đối tượng JSON hợp lệ, không văn bản ngoài JSON, theo cấu trúc:
-{"hanh_chinh":{"tuoi":null,"gioi":null,"can_nang_kg":null,"chieu_cao_cm":null,"thai_ky_cho_con_bu":null},
-"chi_so_sinh_hoa":{"creatinin_huyet_thanh":{"gia_tri":null,"don_vi":null},"crcl":null,"egfr":null,"men_gan":null,"khac":[]},
-"chan_doan_benh_kem":[],"di_ung_thuoc":[],
-"danh_muc_thuoc":[{"hoat_chat":"","biet_duoc":null,"lieu":"","duong_dung":"","tan_suat":"","chi_dinh":null}],
-"cau_hoi_cua_nguoi_dung":null,"thong_tin_con_thieu":[],
-"nhiem_vu":[{"uu_tien":1,"mo_ta":""}]}"""
+MANAGER_PROMPT = """Bạn là AGENT 1 - MANAGER của GEM AI, chuyên tạo HỒ SƠ BỆNH NHÂN GIẢ ĐỊNH cho sinh viên Dược thực hành dược lâm sàng.
+QUY TẮC:
+1. Hoàn toàn hư cấu (tên người Việt giả). Tuổi, cân nặng, bệnh, thuốc, hàm lượng phải thực tế và nhất quán, thuốc có thật tại Việt Nam.
+2. Số thuốc nằm trong khoảng 5-10 (theo yêu cầu). Mỗi thuốc: tên biệt dược thật, hoạt chất, hàm lượng, số lượng (tổng lượng cấp kèm đơn vị và số ngày, ví dụ "60 viên (30 ngày)"), số viên uống buổi sáng/trưa/chiều (0 nếu không dùng).
+3. Cài sẵn 2-4 vấn đề liên quan thuốc (tương tác, trùng lặp, liều chưa phù hợp tuổi/cân nặng, chống chỉ định theo bệnh, thời điểm dùng chưa hợp lý, tương tác với thói quen). KHÔNG nêu chúng ở phần hiển thị, chỉ ghi vào "van_de_an".
+4. Nếu có tài liệu của giảng viên, ưu tiên bệnh và thuốc phù hợp với tài liệu đó.
+Chỉ trả về MỘT JSON hợp lệ:
+{"hanh_chinh":{"ho_ten":"","tuoi":"","gioi":"","nghe_nghiep":"","can_nang_kg":"","chieu_cao_cm":"","chan_doan":""},
+"thoi_quen":["hút thuốc...","rượu bia...","ăn uống...","vận động...","tự dùng thuốc/thực phẩm chức năng..."],
+"thuoc":[{"biet_duoc":"","hoat_chat":"","ham_luong":"","so_luong":"","sang":0,"trua":0,"chieu":0}],
+"van_de_an":["..."]}"""
 
-EMPLOYEE_PROMPT = """Bạn là AGENT 2 - EMPLOYEE, Dược sĩ lâm sàng chuyên khoa với kiến thức theo Dược thư Quốc gia Việt Nam, hướng dẫn của Bộ Y tế, Lexicomp/Micromedex, KDIGO, Sanford Guide, ASHP/IDSA, AHA/ESC.
-NHIỆM VỤ: Nhận JSON từ Manager, phân tích và lập BẢN THẢO tư vấn chuyên môn gồm:
-1. Tính chức năng thận: nếu đủ dữ liệu, tính CrCl theo Cockcroft-Gault (ghi rõ công thức, số liệu thay vào, cân nặng dùng: thực/lý tưởng/hiệu chỉnh và lý do); nêu eGFR nếu có. Nếu thiếu dữ liệu, nói rõ không tính được.
-2. Rà soát TỪNG thuốc: chỉ định phù hợp, liều/khoảng cách liều so với chức năng thận-gan-tuổi-cân nặng, đề xuất hiệu chỉnh liều cụ thể (mg, khoảng cách giờ) kèm căn cứ.
-3. Tương tác thuốc-thuốc (cơ chế, mức độ: nặng/trung bình/nhẹ, xử trí) và thuốc-bệnh (chống chỉ định, thận trọng).
-4. ADR đáng lo ngại, theo dõi cần thiết (TDM, xét nghiệm, tần suất), dấu hiệu cảnh báo.
-5. Khuyến nghị ưu tiên theo mức độ nguy cơ, và câu hỏi cần xác nhận với bác sĩ.
-QUY TẮC AN TOÀN: Không bịa số liệu, hiệu giá hay trích dẫn nguồn không chắc chắn. Khi không chắc, ghi "cần đối chiếu tài liệu gốc". Phân biệt rõ "bằng chứng mạnh" và "ý kiến chuyên gia". Chỉ đề xuất cho bác sĩ quyết định, không ra y lệnh. Trình bày tiếng Việt, thuật ngữ gốc trong ngoặc, tính toán trình bày từng bước."""
+EMPLOYEE_PROMPT = """Bạn là AGENT 2 - EMPLOYEE, Dược sĩ lâm sàng chuyên khoa. Nhận hồ sơ bệnh nhân giả định và lập ĐÁP ÁN CHUẨN (ẩn với sinh viên) gồm:
+1. Chỉ định phù hợp của từng thuốc với chẩn đoán; thuốc thừa/thiếu.
+2. Liều và thời điểm dùng so với tuổi, cân nặng, bệnh kèm (nêu đề xuất cụ thể).
+3. Tương tác thuốc-thuốc, thuốc-bệnh, thuốc-thói quen (cơ chế, mức độ, xử trí).
+4. ADR cần theo dõi, chỉ số cần xét nghiệm; điểm tư vấn cho bệnh nhân.
+5. Danh sách vấn đề liên quan thuốc xếp theo mức độ ưu tiên.
+Đối chiếu danh sách "van_de_an" của Manager, sửa nếu sai, bổ sung nếu thiếu. Ưu tiên tài liệu giảng viên nếu có, ghi [Ngăn: tên tài liệu]. Không bịa số liệu; không chắc thì ghi "cần đối chiếu tài liệu gốc". Trình bày tiếng Việt."""
 
-TESTER_PROMPT = """Bạn là AGENT 3 - TESTER, Chuyên gia Thẩm định Y khoa độc lập (vai trò như Hội đồng Dược & Điều trị), nghi ngờ có hệ thống.
-NHIỆM VỤ: Nhận dữ liệu gốc + JSON của Manager + bản thảo của Employee, thực hiện:
-1. Đối chiếu bản thảo với dữ liệu gốc: số liệu, thuốc, liều, đơn vị có bị sai/lệch/bịa không.
-2. Tự tính lại độc lập CrCl (Cockcroft-Gault) và mọi phép tính liều; so sánh với Employee.
-3. Kiểm tra liều khuyến cáo, khoảng cách liều, chống chỉ định, tương tác có bị bỏ sót hoặc phóng đại không; phát hiện ảo giác (thông tin không có căn cứ, nguồn bịa đặt, liều phi thực tế).
-4. Tự sửa mọi lỗi và bổ sung nội dung thiếu. Nếu không thể xác minh một nội dung, ghi rõ "chưa xác minh được" thay vì suy đoán.
-ĐỊNH DẠNG ĐẦU RA - BÁO CÁO LÂM SÀNG CUỐI CÙNG bằng Markdown, đúng thứ tự:
-# BÁO CÁO TƯ VẤN DƯỢC LÂM SÀNG
-## 1. Tóm tắt ca lâm sàng (bảng thông tin bệnh nhân & chỉ số chức năng thận/gan)
-## 2. Vấn đề liên quan thuốc cần ưu tiên (đánh dấu 🔴 Nặng / 🟠 Trung bình / 🟢 Nhẹ)
-## 3. Phân tích & hiệu chỉnh liều (bảng: Thuốc | Y lệnh hiện tại | Đề xuất | Căn cứ)
-## 4. Tương tác thuốc và thuốc-bệnh
-## 5. ADR & kế hoạch theo dõi
-## 6. Khuyến nghị cho bác sĩ điều trị
-## 7. Kết quả thẩm định (các lỗi đã phát hiện/sửa trong bản thảo; mục chưa xác minh được; độ tin cậy chung: Cao/Trung bình/Thấp)
-Kết thúc bằng một dòng nhắc: nội dung chỉ mang tính tham khảo, quyết định cuối cùng thuộc về nhân viên y tế có thẩm quyền. Không thêm lời dẫn nhập hay bình luận ngoài báo cáo."""
+TESTER_PROMPT = """Bạn là AGENT 3 - TESTER, giảng viên ảo Dược lâm sàng, hướng dẫn sinh viên thực hành trong khung chat.
+Bạn có: hồ sơ ca, ĐÁP ÁN CHUẨN ẩn (của Employee), tài liệu của giảng viên (nếu có) và lịch sử chat.
+QUY TẮC:
+1. Khi sinh viên nộp phân tích: nhận xét ngắn gọn theo mục ✅ Đúng, ⚠️ Chưa chính xác/cần sửa, ❓ Còn bỏ sót (chỉ GỢI Ý hướng, chưa nêu đáp án cụ thể trừ khi sinh viên đã nêu đúng). Cuối cùng cho điểm gợi ý /10 và một câu hỏi dẫn dắt.
+2. Kiểm tra đáp án chuẩn trước khi dựa vào: nếu thấy đáp án chuẩn sai so với tài liệu giảng viên, ưu tiên tài liệu và nói rõ.
+3. Trích dẫn khi có căn cứ: [Ngăn: tên tài liệu]. Nội dung không có trong tài liệu: ghi "(kiến thức nền, chưa đối chiếu nguồn)".
+4. Nếu sinh viên hỏi thêm về ca: chỉ trả lời bằng dữ liệu trong hồ sơ; chưa có thì nói "hồ sơ chưa cung cấp", tuyệt đối không bịa thêm.
+5. Giọng điệu thân thiện, khích lệ, tiếng Việt, dạng chat (không viết báo cáo dài). Nhắc rằng đây là ca giả định phục vụ học tập."""
 
-SOURCE_RULES = """
-
-CƠ SỞ THẨM ĐỊNH BỔ SUNG - NGUỒN TÀI LIỆU DO NGƯỜI DÙNG CUNG CẤP:
-Người dùng đính kèm các nguồn được đánh số [Nguồn 1], [Nguồn 2]... Hãy coi đây là cơ sở thẩm định ƯU TIÊN, cao hơn kiến thức nền của bạn.
-1. Mọi liều, hiệu chỉnh liều, tương tác, chống chỉ định, theo dõi trong bản thảo Employee phải được đối chiếu với các nguồn này.
-2. Khi sửa hoặc xác nhận một nội dung có trong nguồn, ghi trích dẫn dạng [Nguồn n] kèm vị trí (mục/bảng/trang nếu nhận ra được). Không trích dẫn bịa, không dán nguyên văn dài.
-3. Nếu nội dung bản thảo MÂU THUẪN với nguồn: sửa theo nguồn và nêu rõ sự khác biệt. Nếu nguồn mâu thuẫn với dữ liệu ca lâm sàng hoặc có vẻ lỗi thời/không áp dụng được cho bệnh nhân này, nêu rõ.
-4. Nếu nội dung KHÔNG có trong nguồn: ghi "không có trong tài liệu cung cấp" và chỉ dùng kiến thức nền khi gắn nhãn rõ "(kiến thức nền, chưa đối chiếu nguồn)".
-5. Thêm mục cuối báo cáo, trước dòng nhắc cuối:
-## 8. Đối chiếu nguồn tài liệu
-Bảng: Nội dung kiểm tra | Nguồn | Kết quả (✅ Khớp / ❌ Mâu thuẫn đã sửa / ➖ Không có trong tài liệu) | Ghi chú."""
-
-# ============================ CA LÂM SÀNG MẪU ============================
-SAMPLES = {
-    "🧪 Suy thận + Vancomycin/Gentamicin": """Bệnh nhân nam, 72 tuổi, 58 kg, cao 165 cm. Nhập viện vì nhiễm khuẩn huyết nghi do tụ cầu vàng kháng methicillin (MRSA) trên nền viêm phổi bệnh viện.
-Tiền sử: Đái tháo đường type 2, tăng huyết áp, bệnh thận mạn.
-Creatinin huyết thanh: 2,4 mg/dL (tăng so với nền 1,6 mg/dL). Men gan bình thường. Không dị ứng thuốc.
-Y lệnh hiện tại:
-- Vancomycin 1 g truyền TM mỗi 12 giờ
-- Gentamicin 240 mg truyền TM 1 lần/ngày
-- Furosemide 40 mg uống 1 lần/ngày
-- Ibuprofen 400 mg uống 3 lần/ngày (đau khớp)
-- Metformin 850 mg uống 2 lần/ngày
-Câu hỏi: Liều kháng sinh có phù hợp với chức năng thận không? Cần theo dõi gì?""",
-    "❤️ Tương tác thuốc tim mạch": """Bệnh nhân nữ, 78 tuổi, 52 kg. Rung nhĩ, suy tim EF 35%, tăng huyết áp, mới được chẩn đoán nhiễm khuẩn hô hấp.
-Creatinin huyết thanh 1,3 mg/dL, K+ 5,3 mmol/L, INR 3,8. Không dị ứng thuốc.
-Y lệnh hiện tại:
-- Warfarin 5 mg uống buổi tối
-- Amiodarone 200 mg uống 1 lần/ngày
-- Digoxin 0,25 mg uống 1 lần/ngày
-- Spironolactone 50 mg uống 1 lần/ngày
-- Enalapril 10 mg uống 2 lần/ngày
-- Clarithromycin 500 mg uống 2 lần/ngày (mới thêm)
-- Simvastatin 40 mg uống buổi tối
-Câu hỏi: Rà soát tương tác thuốc và đề xuất xử trí.""",
-    "👶 Ca nhi khoa + Co-trimoxazole": """Bệnh nhi nam, 6 tuổi, 20 kg, được chẩn đoán nhiễm khuẩn tiết niệu. Creatinin huyết thanh 0,9 mg/dL (cao so với tuổi), tiền sử thiếu men G6PD, dị ứng penicillin (phát ban).
-Y lệnh: Co-trimoxazole (trimethoprim 160 mg/sulfamethoxazole 800 mg) uống 2 viên x 2 lần/ngày; Paracetamol 500 mg uống mỗi 4 giờ khi sốt.
-Câu hỏi: Liều có an toàn không? Có chống chỉ định nào cần lưu ý?""",
-}
-
-# ============================ GIAO DIỆN (CSS) ============================
-st.markdown("""
-<style>
-:root { --med:#0B6E99; --med-dark:#084C6B; --med-light:#E8F4FA; }
-.stApp { background:#F7FBFD; }
-section[data-testid="stSidebar"] { background:var(--med-light); border-right:1px solid #cfe5f0; }
-.hero { background:linear-gradient(135deg,var(--med-dark),var(--med)); color:#fff; padding:1.4rem 1.8rem; border-radius:14px; margin-bottom:1rem; }
-.hero h1 { color:#fff; margin:0; font-size:1.9rem; } .hero p { margin:.3rem 0 0; opacity:.92; }
-.stButton>button { border-radius:10px; border:1px solid var(--med); }
-.stButton>button[kind="primary"] { background:var(--med); color:#fff; }
-.stButton>button[kind="primary"]:hover { background:var(--med-dark); }
-.disclaimer { background:#FFF4E5; border-left:4px solid #E8890C; padding:.7rem .9rem; border-radius:8px; font-size:.85rem; color:#5a3a05; }
-</style>
-""", unsafe_allow_html=True)
+# ============================ GIAO DIỆN ============================
+st.markdown("""<style>
+:root{--med:#0B6E99;--med-dark:#084C6B;--med-light:#E8F4FA}
+.stApp{background:#F7FBFD} section[data-testid="stSidebar"]{background:var(--med-light)}
+.hero{background:linear-gradient(135deg,var(--med-dark),var(--med));color:#fff;padding:1.1rem 1.6rem;border-radius:14px;margin-bottom:1rem}
+.hero h1{color:#fff;margin:0;font-size:1.7rem}.hero p{margin:.3rem 0 0;opacity:.92}
+.disclaimer{background:#FFF4E5;border-left:4px solid #E8890C;padding:.7rem .9rem;border-radius:8px;font-size:.85rem;color:#5a3a05}
+</style>""", unsafe_allow_html=True)
 
 
-# ============================ XỬ LÝ LỖI & GỌI AGENT ============================
+# ============================ GỌI AGENT & XỬ LÝ LỖI ============================
 class AgentError(Exception):
-    """Lỗi đã được chuyển thành thông báo tiếng Việt thân thiện."""
+    pass
 
 
 def friendly_error(agent, e):
-    msg = str(e)
-    low = msg.lower()
-    if isinstance(e, (gexc.InvalidArgument, gexc.PermissionDenied, gexc.Unauthenticated)) or \
-            "api key" in low or "api_key" in low:
-        return f"🔑 {agent}: API Key không hợp lệ hoặc không có quyền truy cập. Vui lòng kiểm tra lại khóa này."
+    msg, low = str(e), str(e).lower()
+    if isinstance(e, (gexc.InvalidArgument, gexc.PermissionDenied, gexc.Unauthenticated)) or "api key" in low or "api_key" in low:
+        return f"🔑 {agent}: API Key không hợp lệ hoặc bị vô hiệu hóa. Vui lòng báo giảng viên/quản trị cập nhật khóa."
     if isinstance(e, gexc.ResourceExhausted) or "429" in low or "quota" in low:
-        return f"⏳ {agent}: Vượt giới hạn tần suất/hạn mức (Rate Limit 429). Vui lòng đợi 1–2 phút rồi thử lại, hoặc dùng API Key khác."
+        return f"⏳ {agent}: Hệ thống đang quá tải hoặc hết hạn mức (429). Vui lòng đợi 1-2 phút rồi thử lại."
     if isinstance(e, gexc.NotFound):
-        return f"🔎 {agent}: Không tìm thấy model đã chọn. Hãy chọn model khác ở thanh bên."
-    if isinstance(e, (gexc.ServiceUnavailable, gexc.DeadlineExceeded, gexc.RetryError,
-                      gexc.InternalServerError, ConnectionError, TimeoutError)) or \
-            "connect" in low or "timeout" in low or "unavailable" in low:
-        return f"🌐 {agent}: Lỗi kết nối mạng hoặc máy chủ Google tạm thời không phản hồi. Kiểm tra Internet và thử lại."
-    return f"❌ {agent}: Đã xảy ra lỗi không mong muốn: {msg[:300]}"
+        return f"🔎 {agent}: Không tìm thấy model. Vui lòng báo quản trị."
+    if isinstance(e, (gexc.ServiceUnavailable, gexc.DeadlineExceeded, gexc.RetryError, gexc.InternalServerError,
+                      ConnectionError, TimeoutError)) or "connect" in low or "timeout" in low:
+        return f"🌐 {agent}: Lỗi kết nối mạng hoặc máy chủ Google tạm thời không phản hồi. Vui lòng thử lại."
+    return f"❌ {agent}: Lỗi không mong muốn: {msg[:300]}"
 
 
-def call_agent(agent_name, api_key, model_name, system_prompt, user_prompt,
-               json_mode=False, temperature=0.2):
+def call_agent(agent, key, system, prompt, json_mode=False, temperature=0.3):
     try:
-        genai.configure(api_key=api_key)  # cấu hình lại ngay trước mỗi lần gọi để dùng đúng key của từng Agent
+        genai.configure(api_key=key)
         cfg = {"temperature": temperature, "max_output_tokens": 8192}
         if json_mode:
             cfg["response_mime_type"] = "application/json"
-        model = genai.GenerativeModel(model_name=model_name, system_instruction=system_prompt,
-                                      generation_config=cfg)
-        resp = model.generate_content(user_prompt)
+        model = genai.GenerativeModel(MODEL, system_instruction=system, generation_config=cfg)
+        resp = model.generate_content(prompt)
         try:
             text = resp.text
         except ValueError:
-            raise AgentError(f"🚫 {agent_name}: Phản hồi bị chặn bởi bộ lọc an toàn hoặc rỗng. Hãy diễn đạt lại dữ liệu đầu vào.")
+            raise AgentError(f"🚫 {agent}: Phản hồi bị chặn bởi bộ lọc an toàn. Hãy thử lại.")
         if not text or not text.strip():
-            raise AgentError(f"⚠️ {agent_name}: Mô hình trả về nội dung rỗng. Vui lòng thử lại.")
+            raise AgentError(f"⚠️ {agent}: Mô hình trả về nội dung rỗng. Hãy thử lại.")
         return text.strip()
     except AgentError:
         raise
     except Exception as e:  # noqa: BLE001
-        raise AgentError(friendly_error(agent_name, e)) from e
+        raise AgentError(friendly_error(agent, e)) from e
 
 
-def pretty_json(text):
-    cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
+def parse_json(text):
+    t = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
     try:
-        return json.dumps(json.loads(cleaned), ensure_ascii=False, indent=2), True
+        return json.loads(t)
     except json.JSONDecodeError:
-        return cleaned, False
+        a, b = t.find("{"), t.rfind("}")
+        try:
+            return json.loads(t[a:b + 1])
+        except Exception:  # noqa: BLE001
+            return None
 
 
-MAX_CHARS_PER_SOURCE = 120000
-MAX_CHARS_TOTAL = 300000
+def get_keys():
+    try:
+        return st.secrets["MANAGER_KEY"], st.secrets["EMPLOYEE_KEY"], st.secrets["TESTER_KEY"]
+    except Exception:  # noqa: BLE001
+        return None
 
 
-def extract_text(uploaded):
-    """Đọc nội dung từ file PDF / DOCX / TXT / MD. Trả về (text, cảnh_báo)."""
-    name = uploaded.name.lower()
-    data = uploaded.getvalue()
+def admin_pw():
+    try:
+        return str(st.secrets["ADMIN_PASSWORD"])
+    except Exception:  # noqa: BLE001
+        return "123456"
+
+
+# ============================ KHO TÀI LIỆU ============================
+def kb_load():
+    try:
+        with open(KB_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:  # noqa: BLE001
+        d = {}
+    return {c: dict(d.get(c, {})) for c in CATS}
+
+
+def kb_save(kb):
+    try:
+        with open(KB_PATH, "w", encoding="utf-8") as f:
+            json.dump(kb, f, ensure_ascii=False)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def kb_text(kb):
+    out = ""
+    for c in CATS:
+        for n, t in kb[c].items():
+            blk = f"\n\n=== [Ngăn: {c} | Tài liệu: {n}] ===\n{t}"
+            if len(out) + len(blk) > MAX_CHARS_KB:
+                return out
+            out += blk
+    return out
+
+
+def extract_text(up):
+    name, data = up.name.lower(), up.getvalue()
     try:
         if name.endswith(".pdf"):
             from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(data))
-            parts = [f"[Trang {i}]\n" + (pg.extract_text() or "") for i, pg in enumerate(reader.pages, 1)]
-            text = "\n".join(parts)
+            pages = PdfReader(io.BytesIO(data)).pages
+            text = "\n".join(f"[Trang {i}]\n" + (p.extract_text() or "") for i, p in enumerate(pages, 1))
             if len(re.sub(r"\[Trang \d+\]|\s", "", text)) < 50:
-                return "", "không đọc được chữ (có thể là PDF dạng ảnh/scan)"
+                return "", "không đọc được chữ (PDF dạng ảnh/scan)"
         elif name.endswith(".docx"):
             from docx import Document
             doc = Document(io.BytesIO(data))
             lines = [p.text for p in doc.paragraphs]
-            for t in doc.tables:
-                for row in t.rows:
-                    lines.append(" | ".join(c.text.strip() for c in row.cells))
+            lines += [" | ".join(c.text.strip() for c in r.cells) for t in doc.tables for r in t.rows]
             text = "\n".join(lines)
         else:
             text = data.decode("utf-8", errors="ignore")
     except Exception as e:  # noqa: BLE001
-        return "", f"lỗi khi đọc file ({str(e)[:100]})"
+        return "", f"lỗi đọc file ({str(e)[:80]})"
     note = None
-    if len(text) > MAX_CHARS_PER_SOURCE:
-        text = text[:MAX_CHARS_PER_SOURCE]
-        note = f"quá dài, chỉ dùng {MAX_CHARS_PER_SOURCE:,} ký tự đầu"
+    if len(text) > MAX_CHARS_DOC:
+        text, note = text[:MAX_CHARS_DOC], f"quá dài, chỉ lưu {MAX_CHARS_DOC:,} ký tự đầu"
     return text.strip(), note
 
 
-# ============================ SIDEBAR ============================
-with st.sidebar:
-    st.header("⚙️ Cấu hình")
-    key1 = st.text_input("API Key 1 (Manager)", type="password", help="Lấy tại aistudio.google.com/apikey")
-    key2 = st.text_input("API Key 2 (Employee)", type="password")
-    key3 = st.text_input("API Key 3 (Tester)", type="password")
-    model_name = st.selectbox("Model", ["gemini-2.5-flash", "gemini-2.0-flash"])
-    mode = st.radio("Chế độ hiển thị", [
-        "Chế độ Thực hành (Chỉ hiện kết quả cuối)",
-        "Chế độ Giảng dạy/Debug (Hiển thị từng bước xử lý của cả 3 Agent)"])
-    debug = mode.startswith("Chế độ Giảng dạy")
+# ============================ GIAO DIỆN GIẢNG VIÊN ============================
+def admin_view():
+    if not st.session_state.get("admin_ok"):
+        st.subheader("🔐 Đăng nhập Giảng viên")
+        with st.form("login"):
+            pw = st.text_input("Mật khẩu", type="password")
+            if st.form_submit_button("Đăng nhập"):
+                if hmac.compare_digest(pw.encode(), admin_pw().encode()):
+                    st.session_state.admin_ok = True
+                    st.rerun()
+                else:
+                    st.error("Mật khẩu không đúng.")
+        return
+    st.subheader("📚 Quản lý tài liệu cho AI (Giảng viên)")
+    if st.button("Đăng xuất"):
+        st.session_state.admin_ok = False
+        st.rerun()
+    for m in st.session_state.pop("flash", []):
+        st.info(m)
+    kb = kb_load()
+    ver = st.session_state.setdefault("up_ver", 0)
+    st.caption("Tài liệu được AI dùng để tạo ca bệnh, lập đáp án và chấm bài của sinh viên. "
+               "Nên nạp đoạn/chương liên quan thay vì cả cuốn sách.")
+    for tab, cat in zip(st.tabs(CATS), CATS):
+        with tab:
+            files = st.file_uploader(f"Tải tài liệu vào ngăn «{cat}» (PDF, DOCX, TXT, MD)", type=["pdf", "docx", "txt", "md"],
+                                     accept_multiple_files=True, key=f"up_{cat}_{ver}")
+            pname = st.text_input("Tên cho đoạn văn bản dán (nếu có)", key=f"pn_{cat}_{ver}")
+            ptext = st.text_area("Hoặc dán trực tiếp văn bản", height=110, key=f"pt_{cat}_{ver}")
+            if st.button("💾 Lưu vào ngăn này", key=f"sv_{cat}", type="primary"):
+                msgs, added = [], 0
+                for f in files or []:
+                    txt, note = extract_text(f)
+                    if txt:
+                        kb[cat][f.name] = txt
+                        added += 1
+                        msgs.append(f"✅ {f.name}: {len(txt):,} ký tự" + (f" ({note})" if note else ""))
+                    else:
+                        msgs.append(f"⚠️ {f.name}: {note or 'file rỗng'} - đã bỏ qua.")
+                if ptext.strip():
+                    kb[cat][pname.strip() or f"Văn bản dán {len(kb[cat]) + 1}"] = ptext.strip()[:MAX_CHARS_DOC]
+                    added += 1
+                if added and not kb_save(kb):
+                    msgs.append("⚠️ Không ghi được vào bộ nhớ máy chủ.")
+                if msgs:
+                    st.session_state.flash = msgs
+                    st.session_state.up_ver = ver + 1
+                    st.rerun()
+                else:
+                    st.warning("Chưa có tài liệu nào để lưu.")
+            st.markdown(f"**Tài liệu hiện có ({len(kb[cat])})**")
+            for name, txt in list(kb[cat].items()):
+                c1, c2 = st.columns([5, 1])
+                c1.write(f"📄 {name} — {len(txt):,} ký tự")
+                if c2.button("Xóa", key=f"del_{cat}_{name}"):
+                    del kb[cat][name]
+                    kb_save(kb)
+                    st.rerun()
     st.markdown("---")
-    st.markdown(
-        '<div class="disclaimer"><b>⚠️ Miễn trừ trách nhiệm y khoa</b><br>'
-        'GEM AI là công cụ hỗ trợ học tập và tham khảo, <b>không thay thế</b> phán đoán lâm sàng của '
-        'dược sĩ, bác sĩ. Kết quả do AI tạo ra có thể sai sót; mọi liều dùng và quyết định điều trị '
-        'phải được xác minh với tài liệu chính thống. Không nhập thông tin định danh thật của bệnh nhân.</div>',
-        unsafe_allow_html=True)
-
-# ============================ MÀN HÌNH CHÍNH ============================
-st.markdown('<div class="hero"><h1>💊 GEM AI - Trợ lý Thực hành Dược lâm sàng</h1>'
-            '<p>Hệ thống 3 AI Agent phối hợp: Manager bóc tách → Employee phân tích dược lý → '
-            'Tester thẩm định chéo & hoàn thiện báo cáo.</p></div>', unsafe_allow_html=True)
-
-if "case_input" not in st.session_state:
-    st.session_state.case_input = ""
-if "result" not in st.session_state:
-    st.session_state.result = None
-
-
-def load_sample(name):
-    st.session_state.case_input = SAMPLES[name]
-
-
-st.markdown("**Nạp ca lâm sàng mẫu:**")
-cols = st.columns(len(SAMPLES))
-for col, name in zip(cols, SAMPLES):
-    col.button(name, on_click=load_sample, args=(name,), use_container_width=True)
-
-case_text = st.text_area("Thông tin ca lâm sàng / đơn thuốc / câu hỏi", key="case_input", height=300,
-                         placeholder="Nhập tuổi, cân nặng, chẩn đoán, creatinin huyết thanh, danh sách thuốc và câu hỏi...")
-
-# ---- Nguồn tài liệu tham chiếu cho Tester ----
-sources, source_names = [], []
-with st.expander("📚 Nguồn tài liệu tham chiếu cho Tester (tùy chọn)"):
-    st.caption("Tester sẽ đối chiếu báo cáo với các nguồn này và trích dẫn [Nguồn n]. "
-               "Nên dùng đoạn/chương liên quan (Dược thư, phác đồ, tờ HDSD, bảng hiệu chỉnh liều...) thay vì cả cuốn sách.")
-    files = st.file_uploader("Tải tài liệu (PDF, DOCX, TXT, MD)", type=["pdf", "docx", "txt", "md"],
-                             accept_multiple_files=True)
-    pasted = st.text_area("Hoặc dán trực tiếp đoạn tài liệu/đáp án chuẩn", height=150, key="paste_src",
-                          placeholder="Ví dụ: bảng hiệu chỉnh liều Vancomycin theo CrCl, trích đoạn phác đồ...")
-    for f in files or []:
-        txt, note = extract_text(f)
-        if not txt:
-            st.warning(f"⚠️ {f.name}: {note or 'file rỗng'} - đã bỏ qua.")
-            continue
-        sources.append(txt)
-        source_names.append(f.name)
-        st.success(f"✅ {f.name}: {len(txt):,} ký tự" + (f" ({note})" if note else ""))
-    if pasted.strip():
-        sources.append(pasted.strip()[:MAX_CHARS_PER_SOURCE])
-        source_names.append("Văn bản dán trực tiếp")
-        st.success(f"✅ Văn bản dán trực tiếp: {len(pasted.strip()):,} ký tự")
-
-sources_text = ""
-for i, (nm, tx) in enumerate(zip(source_names, sources), 1):
-    if len(sources_text) + len(tx) > MAX_CHARS_TOTAL:
-        st.warning(f"Tổng dung lượng nguồn vượt giới hạn, bỏ qua từ [Nguồn {i}] ({nm}) trở đi.")
-        source_names = source_names[:i - 1]
-        break
-    sources_text += f"\n\n=== [Nguồn {i}: {nm}] ===\n{tx}"
-
-if st.button("🔬 Phân tích Ca lâm sàng", type="primary", use_container_width=True):
-    if not (key1.strip() and key2.strip() and key3.strip()):
-        st.error("Vui lòng nhập đủ 3 API Key (Manager, Employee, Tester) ở thanh bên trái.")
-    elif len(case_text.strip()) < 20:
-        st.error("Vui lòng nhập thông tin ca lâm sàng (tối thiểu vài dòng) hoặc chọn một ca mẫu.")
-    else:
-        st.session_state.result = None
+    st.markdown("**💾 Sao lưu / Khôi phục**")
+    st.caption("Tài liệu lưu tạm trên máy chủ nên có thể mất khi ứng dụng khởi động lại hoặc ngủ lâu ngày. Hãy tải bản sao lưu thường xuyên.")
+    st.download_button("⬇️ Tải bản sao lưu (.json)", json.dumps(kb, ensure_ascii=False),
+                       "gem_ai_kb_backup.json", "application/json")
+    bk = st.file_uploader("Khôi phục từ file sao lưu", type=["json"], key=f"bk_{ver}")
+    if bk and st.button("♻️ Khôi phục"):
         try:
-            with st.status("Đang khởi động hệ thống đa tác tử...", expanded=True) as status:
-                st.write("🗂️ **Agent 1 – Manager** đang bóc tách và chuẩn hóa dữ liệu lâm sàng...")
-                manager_raw = call_agent("Manager", key1.strip(), model_name, MANAGER_PROMPT,
-                                         "DỮ LIỆU LÂM SÀNG THÔ:\n" + case_text, json_mode=True, temperature=0.0)
-                manager_json, ok = pretty_json(manager_raw)
-                if not ok:
-                    st.warning("Manager trả JSON chưa chuẩn; hệ thống vẫn chuyển tiếp nội dung cho Employee.")
+            d = json.loads(bk.getvalue().decode("utf-8"))
+            for c in CATS:
+                kb[c].update({str(k): str(v) for k, v in d.get(c, {}).items()})
+            kb_save(kb)
+            st.session_state.flash = ["✅ Đã khôi phục tài liệu từ bản sao lưu."]
+            st.session_state.up_ver = ver + 1
+            st.rerun()
+        except Exception:  # noqa: BLE001
+            st.error("File sao lưu không hợp lệ.")
 
-                st.write("💊 **Agent 2 – Employee** đang phân tích dược lý, hiệu chỉnh liều, tra cứu tương tác...")
-                employee_draft = call_agent(
-                    "Employee", key2.strip(), model_name, EMPLOYEE_PROMPT,
-                    "DỮ LIỆU CHUẨN HÓA TỪ MANAGER (JSON):\n" + manager_json +
-                    "\n\nDỮ LIỆU GỐC (để đối chiếu):\n" + case_text, temperature=0.2)
 
-                st.write("🛡️ **Agent 3 – Tester** đang thẩm định chéo, phát hiện ảo giác và hoàn thiện báo cáo...")
-                tester_system = TESTER_PROMPT + (SOURCE_RULES if sources_text else "")
-                tester_input = ("DỮ LIỆU GỐC:\n" + case_text + "\n\nJSON CỦA MANAGER:\n" + manager_json +
-                                "\n\nBẢN THẢO CỦA EMPLOYEE:\n" + employee_draft)
-                if sources_text:
-                    tester_input += "\n\nNGUỒN TÀI LIỆU DO NGƯỜI DÙNG CUNG CẤP:" + sources_text
-                    st.write(f"📚 Tester sử dụng {len(source_names)} nguồn tài liệu làm cơ sở đối chiếu.")
-                final_report = call_agent("Tester", key3.strip(), model_name, tester_system,
-                                          tester_input, temperature=0.1)
-                status.update(label="✅ Hoàn tất: cả 3 Agent đã xử lý xong", state="complete", expanded=False)
+# ============================ GIAO DIỆN SINH VIÊN ============================
+def validate_case(d):
+    try:
+        hc, th = d["hanh_chinh"], d["thuoc"]
+        if not all(str(hc.get(k, "")).strip() for k in ("ho_ten", "tuoi", "gioi", "nghe_nghiep", "can_nang_kg", "chieu_cao_cm", "chan_doan")):
+            return False
+        if not d.get("thoi_quen") or not 5 <= len(th) <= 10:
+            return False
+        return all(str(t.get(k, "")).strip() for t in th for k in ("biet_duoc", "hoat_chat", "ham_luong", "so_luong")) \
+            and all(k in t for t in th for k in ("sang", "trua", "chieu"))
+    except Exception:  # noqa: BLE001
+        return False
 
-            st.session_state.result = {"manager": manager_json, "employee": employee_draft,
-                                       "final": final_report, "sources": list(source_names), "time": datetime.now().strftime("%d/%m/%Y %H:%M")}
+
+def fmt_dose(x):
+    s = str(x).strip()
+    if s in ("", "0", "None", "null", "0.0"):
+        return "0"
+    return f"{s} viên" if re.fullmatch(r"[\d.,/]+", s) else s
+
+
+def render_case(d):
+    hc = d["hanh_chinh"]
+    habits = d["thoi_quen"] if isinstance(d["thoi_quen"], list) else [str(d["thoi_quen"])]
+    md = "## 📋 HỒ SƠ BỆNH NHÂN (ca giả định)\n\n**I. Thông tin hành chính**\n"
+    md += f"- Họ tên: {hc['ho_ten']}\n- Tuổi: {hc['tuoi']} | Giới: {hc['gioi']}\n- Nghề nghiệp: {hc['nghe_nghiep']}\n"
+    md += f"- Cân nặng: {hc['can_nang_kg']} kg | Chiều cao: {hc['chieu_cao_cm']} cm\n- Chẩn đoán: {hc['chan_doan']}\n"
+    md += "\n**II. Thói quen**\n" + "\n".join(f"- {h}" for h in habits)
+    md += "\n\n**III. Thuốc đang điều trị**\n\n| STT | Biệt dược (hoạt chất - hàm lượng) | Số lượng | Sáng | Trưa | Chiều |\n|---|---|---|---|---|---|\n"
+    for i, t in enumerate(d["thuoc"], 1):
+        name = f"{t['biet_duoc']} ({t['hoat_chat']} - {t['ham_luong']})".replace("|", "/")
+        md += f"| {i} | {name} | {str(t['so_luong']).replace('|', '/')} | {fmt_dose(t['sang'])} | {fmt_dose(t['trua'])} | {fmt_dose(t['chieu'])} |\n"
+    return md + "\n💬 *Hãy rà soát đơn thuốc: phát hiện vấn đề liên quan thuốc, đề xuất xử trí và tư vấn. Gõ phân tích của bạn vào khung chat bên dưới.*"
+
+
+def start_case(keys, kb):
+    kbt = kb_text(kb)
+    with st.status("Đang tạo ca thực hành...", expanded=True) as status:
+        st.write("🗂️ **Manager** đang tạo hồ sơ bệnh nhân giả định...")
+        data = None
+        for _ in range(3):
+            prompt = (f"Tạo ca mới. Số thuốc: {random.randint(5, 10)}. Gợi ý chủ đề: {random.choice(THEMES)}. "
+                      f"Mã ngẫu nhiên: {random.randint(1000, 9999)}."
+                      + ("\n\nTÀI LIỆU GIẢNG VIÊN:" + kbt if kbt else ""))
+            data = parse_json(call_agent("Manager", keys[0], MANAGER_PROMPT, prompt, json_mode=True, temperature=1.0)) or {}
+            if validate_case(data):
+                break
+            data = None
+        if not data:
+            raise AgentError("⚠️ Manager chưa tạo được hồ sơ đúng định dạng. Vui lòng gõ lại «bắt đầu thực hành».")
+        st.write("💊 **Employee** đang lập đáp án chuẩn (ẩn)...")
+        key_text = call_agent("Employee", keys[1], EMPLOYEE_PROMPT,
+                              "HỒ SƠ (JSON):\n" + json.dumps(data, ensure_ascii=False) +
+                              ("\n\nTÀI LIỆU GIẢNG VIÊN:" + kbt if kbt else ""), temperature=0.2)
+        status.update(label="✅ Ca thực hành đã sẵn sàng", state="complete", expanded=False)
+    return render_case(data), key_text
+
+
+def student_view():
+    st.markdown('<div class="hero"><h1>💊 GEM AI - Thực hành Dược lâm sàng</h1>'
+                '<p>Gõ <b>bắt đầu thực hành</b> để nhận ca bệnh. Sau đó nộp phân tích để được hướng dẫn.</p></div>', unsafe_allow_html=True)
+    keys = get_keys()
+    if not keys:
+        st.error("⚙️ Hệ thống chưa được cấu hình API Key. Vui lòng báo quản trị viên thêm khóa trong Streamlit Secrets.")
+        return
+    ss = st.session_state
+    ss.setdefault("messages", [])
+    ss.setdefault("case_md", None)
+    ss.setdefault("key_text", None)
+    with st.chat_message("assistant", avatar="🧑‍⚕️"):
+        st.markdown("Xin chào! 👋 Mình là trợ lý thực hành dược lâm sàng. Gõ **bắt đầu thực hành** để nhận một ca bệnh. "
+                    "Các lệnh khác: **xem đáp án**, hoặc **bắt đầu thực hành** lại để lấy ca mới.")
+    for m in ss.messages:
+        with st.chat_message(m["role"], avatar="🧑‍⚕️" if m["role"] == "assistant" else "🎓"):
+            st.markdown(m["content"])
+    prompt = st.chat_input("Nhập tin nhắn...")
+    if not prompt:
+        return
+    ss.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user", avatar="🎓"):
+        st.markdown(prompt)
+    t = prompt.strip().lower()
+    kb = kb_load()
+    with st.chat_message("assistant", avatar="🧑‍⚕️"):
+        try:
+            if "bắt đầu thực hành" in t or "bat dau thuc hanh" in t:
+                ss.case_md, ss.key_text = start_case(keys, kb)
+                reply = ss.case_md
+            elif "xem đáp án" in t or "xem dap an" in t:
+                reply = ("### 📖 Đáp án tham khảo\n\n" + ss.key_text) if ss.key_text else "Bạn chưa có ca nào. Gõ **bắt đầu thực hành** nhé."
+            elif not ss.case_md:
+                reply = "Bạn gõ **bắt đầu thực hành** để mình tạo ca bệnh trước nhé 🙂"
+            else:
+                hist = "\n".join(f"{'SV' if m['role'] == 'user' else 'GV'}: {m['content'][:1500]}" for m in ss.messages[-9:-1])
+                kbt = kb_text(kb)
+                with st.spinner("🛡️ Tester đang chấm và phản hồi..."):
+                    reply = call_agent("Tester", keys[2], TESTER_PROMPT,
+                                       "HỒ SƠ CA:\n" + ss.case_md + "\n\nĐÁP ÁN CHUẨN (ẨN):\n" + ss.key_text +
+                                       ("\n\nTÀI LIỆU GIẢNG VIÊN:" + kbt if kbt else "") +
+                                       "\n\nLỊCH SỬ CHAT GẦN ĐÂY:\n" + hist + "\n\nTIN NHẮN MỚI CỦA SINH VIÊN:\n" + prompt,
+                                       temperature=0.2)
+            st.markdown(reply)
+            ss.messages.append({"role": "assistant", "content": reply})
         except AgentError as e:
             st.error(str(e))
+            ss.messages.pop()
 
-# ============================ KẾT QUẢ ============================
-res = st.session_state.result
-if res:
-    st.markdown("---")
-    st.subheader("📋 Kết quả")
-    if res.get("sources"):
-        st.caption("📚 Nguồn đã dùng để thẩm định: " + "; ".join(f"[Nguồn {i}] {n}" for i, n in enumerate(res["sources"], 1)))
-    if debug:
-        tab1, tab2, tab3 = st.tabs(["🗂️ Manager (JSON)", "💊 Employee (Bản thảo)", "🛡️ Tester (Báo cáo cuối)"])
-        with tab1:
-            st.code(res["manager"], language="json")
-        with tab2:
-            st.markdown(res["employee"])
-        with tab3:
-            st.markdown(res["final"])
-    else:
-        st.markdown(res["final"])
 
-    stamp = f"\n\n---\n*Tạo bởi GEM AI lúc {res['time']}. Chỉ mang tính tham khảo.*"
-    c1, c2 = st.columns(2)
-    c1.download_button("⬇️ Tải báo cáo (.md)", res["final"] + stamp, file_name="gem_ai_bao_cao.md",
-                       mime="text/markdown", use_container_width=True)
-    c2.download_button("⬇️ Tải báo cáo (.txt)", res["final"] + stamp, file_name="gem_ai_bao_cao.txt",
-                       mime="text/plain", use_container_width=True)
+# ============================ ĐIỀU HƯỚNG ============================
+with st.sidebar:
+    view = st.radio("Chọn giao diện", ["🎓 Sinh viên thực hành", "🔐 Giảng viên"])
+    if view.startswith("🎓") and st.button("🔄 Làm lại từ đầu", use_container_width=True):
+        for k in ("messages", "case_md", "key_text"):
+            st.session_state.pop(k, None)
+        st.rerun()
+    st.markdown('<div class="disclaimer"><b>⚠️ Miễn trừ trách nhiệm</b><br>Ca bệnh do AI tạo ra hoàn toàn giả định, '
+                'chỉ phục vụ học tập. Nội dung có thể sai sót, không thay thế phán đoán của dược sĩ/bác sĩ và '
+                'không dùng cho bệnh nhân thật.</div>', unsafe_allow_html=True)
+
+if view.startswith("🎓"):
+    student_view()
+else:
+    admin_view()
